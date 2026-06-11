@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : ADC pulse capture + Modbus RTU on USART2
+  * @brief          : ADC pulse capture + Modbus RTU on USART2 + COMP1 + DAC1
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -32,12 +32,20 @@
 
 #define ALARM_GPIO_PORT     ALARM_GPIO_Port
 #define ALARM_GPIO_PIN      ALARM_Pin
+
+#define DAC_OVERCURRENT_CODE  3100u
 /* USER CODE END PD */
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
+
+COMP_HandleTypeDef hcomp1;
+
+DAC_HandleTypeDef hdac1;
+
 TIM_HandleTypeDef htim2;
+
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
@@ -73,6 +81,8 @@ static volatile uint8_t modbus_rx_len   = 0;
 static volatile uint8_t modbus_rx_ready = 0;
 static uint8_t uart_rx_byte = 0;
 
+static volatile uint8_t comp_overcurrent = 0;
+
 volatile uint32_t ic_call_cnt = 0;
 /* USER CODE END PV */
 
@@ -82,6 +92,8 @@ static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_COMP1_Init(void);
+static void MX_DAC1_Init(void);
 
 /* USER CODE BEGIN PFP */
 static uint16_t Modbus_CRC16(const uint8_t *buf, uint8_t len);
@@ -171,7 +183,7 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-	(void)GPIO_Pin;
+    (void)GPIO_Pin;
 }
 
 void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
@@ -207,15 +219,24 @@ int main(void)
     MX_GPIO_Init();
     MX_DMA_Init();
     MX_ADC1_Init();
+    MX_DAC1_Init();   /* DAC до COMP, чтобы опорное было готово */
 
-    __HAL_RCC_TIM2_CLK_ENABLE();   // ВАЖНО: до MX_TIM2_Init()
+    __HAL_RCC_TIM2_CLK_ENABLE();  /* явный enable до MX_TIM2_Init */
     MX_TIM2_Init();
 
     MX_USART2_UART_Init();
+    MX_COMP1_Init();
 
     /* USER CODE BEGIN 2 */
     HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
     HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buffer, ADC_BUF_LEN);
+
+    /* Установить порог компаратора через DAC и запустить */
+    HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+    HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, DAC_OVERCURRENT_CODE);
+
+    HAL_COMP_Start(&hcomp1);
+
     HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2);
@@ -223,6 +244,12 @@ int main(void)
 
     while (1)
     {
+        /* Опрос компаратора — без прерывания (polling) */
+        if (HAL_COMP_GetOutputLevel(&hcomp1) == COMP_OUTPUT_LEVEL_HIGH)
+            comp_overcurrent = 1;
+        else
+            comp_overcurrent = 0;
+
         if (capture_done && capture_count > 0)
         {
             __disable_irq();
@@ -258,13 +285,13 @@ int main(void)
             current_mA = 0.0f;
         }
 
-        modbus_regs[0] = (uint16_t)(voltage         * 100.0f);
-        modbus_regs[1] = (uint16_t)(current_mA      * 100.0f);
-        modbus_regs[2] = (uint16_t)(current_peak_mA * 100.0f);
+        modbus_regs[0] = (uint16_t)(voltage           * 100.0f);
+        modbus_regs[1] = (uint16_t)(current_mA        * 100.0f);
+        modbus_regs[2] = (uint16_t)(current_peak_mA   * 100.0f);
         modbus_regs[3] = ((HAL_GetTick() - adc_last_tick) <= SIGNAL_TIMEOUT_MS) ? 1 : 0;
         modbus_regs[4] = (current_mA > 2.5f) ? 1 : 0;
 
-        if ((current_mA > 2.5f) || (pulse_width_us > 300))
+        if (comp_overcurrent || (pulse_width_us > 300))
             HAL_GPIO_WritePin(ALARM_GPIO_PORT, ALARM_GPIO_PIN, GPIO_PIN_SET);
         else
             HAL_GPIO_WritePin(ALARM_GPIO_PORT, ALARM_GPIO_PIN, GPIO_PIN_RESET);
@@ -364,9 +391,9 @@ static void MX_ADC1_Init(void)
     hadc1.Init.ContinuousConvMode    = ENABLE;
     hadc1.Init.NbrOfConversion       = 1;
     hadc1.Init.DiscontinuousConvMode = DISABLE;
-    hadc1.Init.ExternalTrigConv      = ADC_SOFTWARE_START;
+    hadc1.Init.ExternalTrigConv      = ADC_SOFTWARE_START;      /* программный старт */
     hadc1.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    hadc1.Init.DMAContinuousRequests = ENABLE;
+    hadc1.Init.DMAContinuousRequests = ENABLE;                  /* непрерывные DMA запросы */
     hadc1.Init.Overrun               = ADC_OVR_DATA_PRESERVED;
     hadc1.Init.OversamplingMode      = DISABLE;
     if (HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
@@ -383,6 +410,37 @@ static void MX_ADC1_Init(void)
     if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) Error_Handler();
 }
 
+static void MX_COMP1_Init(void)
+{
+    hcomp1.Instance            = COMP1;
+    hcomp1.Init.InputPlus      = COMP_INPUT_PLUS_IO2;       /* PA3 — аналоговый вход */
+    hcomp1.Init.InputMinus     = COMP_INPUT_MINUS_DAC1_CH1; /* порог от DAC */
+    hcomp1.Init.OutputPol      = COMP_OUTPUTPOL_NONINVERTED;
+    hcomp1.Init.Hysteresis     = COMP_HYSTERESIS_NONE;
+    hcomp1.Init.BlankingSrce   = COMP_BLANKINGSRC_NONE;
+    hcomp1.Init.TriggerMode    = COMP_TRIGGERMODE_NONE;
+    if (HAL_COMP_Init(&hcomp1) != HAL_OK) Error_Handler();
+}
+
+static void MX_DAC1_Init(void)
+{
+    DAC_ChannelConfTypeDef sConfig = {0};
+
+    hdac1.Instance = DAC1;
+    if (HAL_DAC_Init(&hdac1) != HAL_OK) Error_Handler();
+
+    sConfig.DAC_HighFrequency            = DAC_HIGH_FREQUENCY_INTERFACE_MODE_AUTOMATIC;
+    sConfig.DAC_DMADoubleDataMode        = DISABLE;
+    sConfig.DAC_SignedFormat             = DISABLE;
+    sConfig.DAC_SampleAndHold            = DAC_SAMPLEANDHOLD_DISABLE;
+    sConfig.DAC_Trigger                  = DAC_TRIGGER_NONE;
+    sConfig.DAC_Trigger2                 = DAC_TRIGGER_NONE;
+    sConfig.DAC_OutputBuffer             = DAC_OUTPUTBUFFER_DISABLE;
+    sConfig.DAC_ConnectOnChipPeripheral  = DAC_CHIPCONNECT_INTERNAL; /* внутренний, на COMP */
+    sConfig.DAC_UserTrimming             = DAC_TRIMMING_FACTORY;
+    if (HAL_DAC_ConfigChannel(&hdac1, &sConfig, DAC_CHANNEL_1) != HAL_OK) Error_Handler();
+}
+
 static void MX_TIM2_Init(void)
 {
     TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
@@ -391,11 +449,11 @@ static void MX_TIM2_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim2.Instance               = TIM2;
-    htim2.Init.Prescaler         = 7;
+    htim2.Init.Prescaler         = 15;
     htim2.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim2.Init.Period            = 0xFFFFFFFF;
     htim2.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;  /* как в рабочей */
     if (HAL_TIM_IC_Init(&htim2) != HAL_OK) Error_Handler();
 
     sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
@@ -415,10 +473,10 @@ static void MX_TIM2_Init(void)
     sConfigIC.ICFilter    = 8;
     if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* Slave: сброс счётчика по фронту TI2FP2 */
+    /* Slave: сброс счётчика по RISING фронту TI2FP2 */
     sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
     sSlaveConfig.InputTrigger     = TIM_TS_TI2FP2;
-    sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
+    sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;   /* RISING, не FALLING */
     sSlaveConfig.TriggerPrescaler = TIM_ICPSC_DIV1;
     sSlaveConfig.TriggerFilter    = 0;
     if (HAL_TIM_SlaveConfigSynchro(&htim2, &sSlaveConfig) != HAL_OK) Error_Handler();
@@ -473,13 +531,13 @@ static void MX_GPIO_Init(void)
     HAL_GPIO_WritePin(ALARM_GPIO_Port, ALARM_Pin, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(LED_GPIO_Port,   LED_Pin,   GPIO_PIN_RESET);
 
-    /* PA0 — ADC1_IN1, аналог (напряжение на шунте) */
+    /* PA0 — ADC1_IN1 (аналог, напряжение на шунте) */
     GPIO_InitStruct.Pin  = GPIO_PIN_0;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-    /* PA1 — TIM2_CH2, AF1 */
+    /* PA1 — TIM2_CH2, AF1 (импульсный вход) */
     GPIO_InitStruct.Pin       = GPIO_PIN_1;
     GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull      = GPIO_PULLDOWN;
@@ -495,7 +553,11 @@ static void MX_GPIO_Init(void)
     GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-    /* PA3 — USART2_RX, AF7 */
+    /* PA3 — USART2_RX, AF7 / COMP1_INP (аналог для компаратора) */
+    /* Если PA3 используется как вход компаратора — оставить ANALOG,
+       если только UART RX — оставить AF_PP. По умолчанию CubeMX
+       назначает COMP1 INP2 на PA3; UART и COMP на одном пине
+       не работают одновременно. Уточни в своём ioc-файле. */
     GPIO_InitStruct.Pin       = GPIO_PIN_3;
     GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull      = GPIO_PULLUP;
@@ -516,8 +578,6 @@ static void MX_GPIO_Init(void)
     GPIO_InitStruct.Pull      = GPIO_NOPULL;
     GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(LED_GPIO_Port, &GPIO_InitStruct);
-
-    /* EXTI1 — НЕ включаем, спад ловим через TIM2 CH1 */
 }
 
 void Error_Handler(void)
