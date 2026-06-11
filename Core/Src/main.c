@@ -1,0 +1,531 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : ADC pulse capture + Modbus RTU on USART2
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+#include "main.h"
+#include <string.h>
+
+/* USER CODE BEGIN Includes */
+/* USER CODE END Includes */
+
+/* USER CODE BEGIN PD */
+#define ADC_BUF_LEN         256
+
+#define VREF                3.3f
+#define R_SHUNT             0.95f
+#define ADC_MAX             4095.0f
+#define SIGNAL_TIMEOUT_MS   1000
+
+#define MODBUS_SLAVE_ADDR   0x01
+#define MODBUS_MAX_REGS     5
+#define MODBUS_RX_BUF_LEN   64
+#define MODBUS_TX_BUF_LEN   64
+
+#define PULSE_MIN_US        10
+#define PULSE_JUMP_FACTOR   10
+#define PERIOD_JUMP_FACTOR  2
+
+#define ALARM_GPIO_PORT     ALARM_GPIO_Port
+#define ALARM_GPIO_PIN      ALARM_Pin
+/* USER CODE END PD */
+
+/* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
+TIM_HandleTypeDef htim2;
+UART_HandleTypeDef huart2;
+
+/* USER CODE BEGIN PV */
+static volatile uint8_t  capture_active    = 0;
+static volatile uint8_t  capture_done      = 0;
+static volatile uint32_t capture_sum       = 0;
+static volatile uint16_t capture_peak      = 0;
+static volatile uint16_t capture_count     = 0;
+
+static volatile uint16_t adc_buffer[ADC_BUF_LEN];
+static volatile uint8_t  adc_half_ready    = 0;
+static volatile uint8_t  adc_full_ready    = 0;
+static volatile uint8_t  capture_ready     = 0;
+
+static volatile uint16_t adc_result        = 0;
+static volatile float    voltage           = 0.0f;
+static volatile float    current_mA        = 0.0f;
+static volatile float    current_peak_mA   = 0.0f;
+static volatile uint32_t adc_last_tick     = 0;
+static volatile uint32_t pulse_width_ticks = 0;
+static volatile uint32_t pulse_period_ticks= 0;
+static volatile uint16_t pulse_width_us    = 0;
+static volatile uint16_t pulse_width_us_raw= 0;
+static volatile uint32_t pulse_period_prev = 0;
+static volatile uint16_t pulse_width_prev  = 0;
+
+static volatile uint32_t modbus_last_byte_tick = 0;
+
+static uint16_t modbus_regs[MODBUS_MAX_REGS];
+static uint8_t  modbus_rx_buf[MODBUS_RX_BUF_LEN];
+static uint8_t  modbus_tx_buf[MODBUS_TX_BUF_LEN];
+static volatile uint8_t modbus_rx_len   = 0;
+static volatile uint8_t modbus_rx_ready = 0;
+static uint8_t uart_rx_byte = 0;
+
+volatile uint32_t ic_call_cnt = 0;
+/* USER CODE END PV */
+
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_USART2_UART_Init(void);
+
+/* USER CODE BEGIN PFP */
+static uint16_t Modbus_CRC16(const uint8_t *buf, uint8_t len);
+static void     Modbus_Process(void);
+/* USER CODE END PFP */
+
+/* USER CODE BEGIN 0 */
+static void Process_Block(const uint16_t *buf, uint16_t len)
+{
+    if (!capture_active) return;
+    for (uint16_t i = 0; i < len; i++)
+    {
+        uint16_t v = buf[i];
+        capture_sum += v;
+        if (v > capture_peak) capture_peak = v;
+        capture_count++;
+    }
+}
+
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance != TIM2) return;
+
+    /* CHANNEL_1 — Falling (спад): останавливаем захват ADC */
+    if (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+    {
+        if (!capture_active) return;
+        capture_active = 0;
+
+        uint16_t remaining = (uint16_t)__HAL_DMA_GET_COUNTER(&hdma_adc1);
+        uint16_t filled    = ADC_BUF_LEN - remaining;
+        if (filled < 4) return;
+
+        for (uint16_t i = 0; i < filled; i++)
+        {
+            uint16_t v = adc_buffer[i];
+            capture_sum += v;
+            if (v > capture_peak) capture_peak = v;
+            capture_count++;
+        }
+        capture_done = 1;
+        return;
+    }
+
+    /* CHANNEL_2 — Rising (фронт): запускаем захват ADC */
+    if (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2)
+    {
+        uint32_t period = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2);
+        uint32_t width  = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+
+        if ((period == 0) || (width == 0) || (width > period)) return;
+
+        uint16_t width_us = (uint16_t)width;
+        pulse_width_us_raw = width_us;
+        if (width_us < PULSE_MIN_US) return;
+
+        if (pulse_width_prev != 0 && pulse_period_prev != 0)
+        {
+            uint32_t p_min = (pulse_period_prev < period) ? pulse_period_prev : period;
+            uint32_t p_max = (pulse_period_prev > period) ? pulse_period_prev : period;
+            if (p_max <= PERIOD_JUMP_FACTOR * p_min)
+            {
+                uint16_t w_min = (pulse_width_prev < width_us) ? pulse_width_prev : width_us;
+                uint16_t w_max = (pulse_width_prev > width_us) ? pulse_width_prev : width_us;
+                if (w_min > 0 && w_max >= (uint32_t)PULSE_JUMP_FACTOR * w_min) return;
+            }
+        }
+
+        pulse_period_ticks = period;
+        pulse_width_ticks  = width;
+        pulse_width_us     = width_us;
+        pulse_width_prev   = width_us;
+        pulse_period_prev  = period;
+        adc_last_tick      = HAL_GetTick();
+
+        if (capture_done) return;
+
+        HAL_ADC_Stop_DMA(&hadc1);
+        capture_sum    = 0;
+        capture_peak   = 0;
+        capture_count  = 0;
+        capture_active = 1;
+        capture_done   = 0;
+        HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buffer, ADC_BUF_LEN);
+    }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+	(void)GPIO_Pin;
+}
+
+void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc->Instance == ADC1)
+        adc_half_ready = 1;
+}
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc->Instance == ADC1)
+        adc_full_ready = 1;
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance != USART2) return;
+
+    if (modbus_rx_len < MODBUS_RX_BUF_LEN)
+        modbus_rx_buf[modbus_rx_len++] = uart_rx_byte;
+
+    modbus_last_byte_tick = HAL_GetTick();
+    HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
+    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+}
+/* USER CODE END 0 */
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+    MX_DMA_Init();
+    MX_ADC1_Init();
+
+    __HAL_RCC_TIM2_CLK_ENABLE();   // ВАЖНО: до MX_TIM2_Init()
+    MX_TIM2_Init();
+
+    MX_USART2_UART_Init();
+
+    /* USER CODE BEGIN 2 */
+    HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buffer, ADC_BUF_LEN);
+    HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
+    HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
+    HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2);
+    /* USER CODE END 2 */
+
+    while (1)
+    {
+        if (capture_done && capture_count > 0)
+        {
+            __disable_irq();
+            capture_done   = 0;
+            uint32_t sum   = capture_sum;
+            uint16_t peak  = capture_peak;
+            uint16_t count = capture_count;
+            __enable_irq();
+
+            adc_result      = (uint16_t)(sum / count);
+            voltage         = ((float)adc_result / ADC_MAX) * VREF;
+            current_mA      = voltage / R_SHUNT;
+            float peak_v    = ((float)peak / ADC_MAX) * VREF;
+            current_peak_mA = peak_v / R_SHUNT;
+            adc_last_tick   = HAL_GetTick();
+        }
+
+        if (adc_half_ready)
+        {
+            __disable_irq(); adc_half_ready = 0; __enable_irq();
+            Process_Block((uint16_t*)&adc_buffer[0], ADC_BUF_LEN / 2);
+        }
+
+        if (adc_full_ready)
+        {
+            __disable_irq(); adc_full_ready = 0; __enable_irq();
+            Process_Block((uint16_t*)&adc_buffer[ADC_BUF_LEN / 2], ADC_BUF_LEN / 2);
+        }
+
+        if ((HAL_GetTick() - adc_last_tick) > SIGNAL_TIMEOUT_MS)
+        {
+            adc_result = 0;
+            current_mA = 0.0f;
+        }
+
+        modbus_regs[0] = (uint16_t)(voltage         * 100.0f);
+        modbus_regs[1] = (uint16_t)(current_mA      * 100.0f);
+        modbus_regs[2] = (uint16_t)(current_peak_mA * 100.0f);
+        modbus_regs[3] = ((HAL_GetTick() - adc_last_tick) <= SIGNAL_TIMEOUT_MS) ? 1 : 0;
+        modbus_regs[4] = (current_mA > 2.5f) ? 1 : 0;
+
+        if ((current_mA > 2.5f) || (pulse_width_us > 300))
+            HAL_GPIO_WritePin(ALARM_GPIO_PORT, ALARM_GPIO_PIN, GPIO_PIN_SET);
+        else
+            HAL_GPIO_WritePin(ALARM_GPIO_PORT, ALARM_GPIO_PIN, GPIO_PIN_RESET);
+
+        if (modbus_rx_len > 0 && !modbus_rx_ready &&
+            (HAL_GetTick() - modbus_last_byte_tick) >= 4)
+            modbus_rx_ready = 1;
+
+        if (modbus_rx_ready)
+        {
+            Modbus_Process();
+            modbus_rx_ready = 0;
+            modbus_rx_len   = 0;
+        }
+    }
+}
+
+/* USER CODE BEGIN 4 */
+static uint16_t Modbus_CRC16(const uint8_t *buf, uint8_t len)
+{
+    uint16_t crc = 0xFFFF;
+    for (uint8_t pos = 0; pos < len; pos++)
+    {
+        crc ^= buf[pos];
+        for (uint8_t i = 0; i < 8; i++)
+            crc = (crc & 0x0001) ? (crc >> 1) ^ 0xA001 : (crc >> 1);
+    }
+    return crc;
+}
+
+static void Modbus_Process(void)
+{
+    if (modbus_rx_len < 8) { modbus_regs[0] = 100; return; }
+
+    uint8_t  slave = modbus_rx_buf[0];
+    uint8_t  func  = modbus_rx_buf[1];
+    uint16_t start = (modbus_rx_buf[2] << 8) | modbus_rx_buf[3];
+    uint16_t qty   = (modbus_rx_buf[4] << 8) | modbus_rx_buf[5];
+
+    uint8_t resp_len = 0;
+    modbus_tx_buf[resp_len++] = slave;
+    modbus_tx_buf[resp_len++] = func;
+    modbus_tx_buf[resp_len++] = (uint8_t)(qty * 2);
+
+    for (uint16_t i = 0; i < qty; i++)
+    {
+        uint16_t v = modbus_regs[start + i];
+        modbus_tx_buf[resp_len++] = (uint8_t)(v >> 8);
+        modbus_tx_buf[resp_len++] = (uint8_t)(v & 0xFF);
+    }
+
+    uint16_t crc = Modbus_CRC16(modbus_tx_buf, resp_len);
+    modbus_tx_buf[resp_len++] = (uint8_t)(crc & 0xFF);
+    modbus_tx_buf[resp_len++] = (uint8_t)(crc >> 8);
+
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+    HAL_UART_Transmit(&huart2, modbus_tx_buf, resp_len, 1000);
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+}
+/* USER CODE END 4 */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+    RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState            = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState        = RCC_PLL_NONE;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) Error_Handler();
+
+    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
+                                     | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_HSI;
+    RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK) Error_Handler();
+}
+
+static void MX_ADC1_Init(void)
+{
+    ADC_MultiModeTypeDef   multimode = {0};
+    ADC_ChannelConfTypeDef sConfig   = {0};
+
+    hadc1.Instance                   = ADC1;
+    hadc1.Init.ClockPrescaler        = ADC_CLOCK_SYNC_PCLK_DIV2;
+    hadc1.Init.Resolution            = ADC_RESOLUTION_12B;
+    hadc1.Init.DataAlign             = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.GainCompensation      = 0;
+    hadc1.Init.ScanConvMode          = ADC_SCAN_DISABLE;
+    hadc1.Init.EOCSelection          = ADC_EOC_SINGLE_CONV;
+    hadc1.Init.LowPowerAutoWait      = DISABLE;
+    hadc1.Init.ContinuousConvMode    = ENABLE;
+    hadc1.Init.NbrOfConversion       = 1;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConv      = ADC_SOFTWARE_START;
+    hadc1.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.DMAContinuousRequests = ENABLE;
+    hadc1.Init.Overrun               = ADC_OVR_DATA_PRESERVED;
+    hadc1.Init.OversamplingMode      = DISABLE;
+    if (HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
+
+    multimode.Mode = ADC_MODE_INDEPENDENT;
+    if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK) Error_Handler();
+
+    sConfig.Channel      = ADC_CHANNEL_1;
+    sConfig.Rank         = ADC_REGULAR_RANK_1;
+    sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+    sConfig.SingleDiff   = ADC_SINGLE_ENDED;
+    sConfig.OffsetNumber = ADC_OFFSET_NONE;
+    sConfig.Offset       = 0;
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) Error_Handler();
+}
+
+static void MX_TIM2_Init(void)
+{
+    TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
+    TIM_SlaveConfigTypeDef  sSlaveConfig       = {0};
+    TIM_MasterConfigTypeDef sMasterConfig      = {0};
+    TIM_IC_InitTypeDef      sConfigIC          = {0};
+
+    htim2.Instance               = TIM2;
+    htim2.Init.Prescaler         = 7;
+    htim2.Init.CounterMode       = TIM_COUNTERMODE_UP;
+    htim2.Init.Period            = 0xFFFFFFFF;
+    htim2.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_IC_Init(&htim2) != HAL_OK) Error_Handler();
+
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK) Error_Handler();
+
+    /* CH2: Direct TI2, Rising — фронт (период + сброс счётчика) */
+    sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_RISING;
+    sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+    sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+    sConfigIC.ICFilter    = 8;
+    if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
+
+    /* CH1: Indirect TI2, Falling — спад (ширина импульса) */
+    sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_FALLING;
+    sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
+    sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+    sConfigIC.ICFilter    = 8;
+    if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
+
+    /* Slave: сброс счётчика по фронту TI2FP2 */
+    sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
+    sSlaveConfig.InputTrigger     = TIM_TS_TI2FP2;
+    sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
+    sSlaveConfig.TriggerPrescaler = TIM_ICPSC_DIV1;
+    sSlaveConfig.TriggerFilter    = 0;
+    if (HAL_TIM_SlaveConfigSynchro(&htim2, &sSlaveConfig) != HAL_OK) Error_Handler();
+
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+    sMasterConfig.MasterSlaveMode     = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK) Error_Handler();
+
+    HAL_NVIC_SetPriority(TIM2_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(TIM2_IRQn);
+}
+
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance                    = USART2;
+    huart2.Init.BaudRate               = 9600;
+    huart2.Init.WordLength             = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits               = UART_STOPBITS_1;
+    huart2.Init.Parity                 = UART_PARITY_NONE;
+    huart2.Init.Mode                   = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl              = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling           = UART_OVERSAMPLING_16;
+    huart2.Init.OneBitSampling         = UART_ONE_BIT_SAMPLE_DISABLE;
+    huart2.Init.ClockPrescaler         = UART_PRESCALER_DIV1;
+    huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+    if (HAL_UART_Init(&huart2) != HAL_OK) Error_Handler();
+    if (HAL_UARTEx_SetTxFifoThreshold(&huart2, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK) Error_Handler();
+    if (HAL_UARTEx_SetRxFifoThreshold(&huart2, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK) Error_Handler();
+    if (HAL_UARTEx_DisableFifoMode(&huart2) != HAL_OK) Error_Handler();
+
+    HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+}
+
+static void MX_DMA_Init(void)
+{
+    __HAL_RCC_DMAMUX1_CLK_ENABLE();
+    __HAL_RCC_DMA1_CLK_ENABLE();
+
+    HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
+}
+
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+
+    HAL_GPIO_WritePin(ALARM_GPIO_Port, ALARM_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(LED_GPIO_Port,   LED_Pin,   GPIO_PIN_RESET);
+
+    /* PA0 — ADC1_IN1, аналог (напряжение на шунте) */
+    GPIO_InitStruct.Pin  = GPIO_PIN_0;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PA1 — TIM2_CH2, AF1 */
+    GPIO_InitStruct.Pin       = GPIO_PIN_1;
+    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull      = GPIO_PULLDOWN;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF1_TIM2;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PA2 — USART2_TX, AF7 */
+    GPIO_InitStruct.Pin       = GPIO_PIN_2;
+    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PA3 — USART2_RX, AF7 */
+    GPIO_InitStruct.Pin       = GPIO_PIN_3;
+    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull      = GPIO_PULLUP;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PB12 — ALARM */
+    GPIO_InitStruct.Pin       = ALARM_Pin;
+    GPIO_InitStruct.Mode      = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(ALARM_GPIO_Port, &GPIO_InitStruct);
+
+    /* PC6 — LED */
+    GPIO_InitStruct.Pin       = LED_Pin;
+    GPIO_InitStruct.Mode      = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LED_GPIO_Port, &GPIO_InitStruct);
+
+    /* EXTI1 — НЕ включаем, спад ловим через TIM2 CH1 */
+}
+
+void Error_Handler(void)
+{
+    __disable_irq();
+    while (1) {}
+}
+
+#ifdef USE_FULL_ASSERT
+void assert_failed(uint8_t *file, uint32_t line) { (void)file; (void)line; }
+#endif
