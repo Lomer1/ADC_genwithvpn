@@ -13,5 +13,5 @@
 ../Core/Src/stm32g4xx_it.c:252:6:TIM2_IRQHandler	1
 ../Core/Src/stm32g4xx_it.c:263:6:TIM3_IRQHandler	1
 ../Core/Src/stm32g4xx_it.c:274:6:TIM4_IRQHandler	1
-../Core/Src/stm32g4xx_it.c:279:6:TIM8_CC_IRQHandler	1
+../Core/Src/stm32g4xx_it.c:279:6:TIM1_CC_IRQHandler	1
 ../Core/Src/stm32g4xx_it.c:288:6:USART2_IRQHandler	1

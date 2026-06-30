@@ -62,7 +62,7 @@ extern ADC_HandleTypeDef hadc2;
 extern TIM_HandleTypeDef htim2;
 extern TIM_HandleTypeDef htim3;
 extern TIM_HandleTypeDef htim4;
-extern TIM_HandleTypeDef htim8;
+extern TIM_HandleTypeDef htim1;
 extern UART_HandleTypeDef huart2;
 /* USER CODE BEGIN EV */
 
@@ -276,9 +276,9 @@ void TIM4_IRQHandler(void)
   HAL_TIM_IRQHandler(&htim4);
 }
 
-void TIM8_CC_IRQHandler(void)        // ← именно CC, не TIM8_IRQHandler!
+void TIM1_CC_IRQHandler(void)
 {
-  HAL_TIM_IRQHandler(&htim8);
+    HAL_TIM_IRQHandler(&htim1);
 }
 
 
