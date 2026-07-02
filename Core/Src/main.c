@@ -11,8 +11,8 @@
 /* USER CODE BEGIN PD */
 #define NUM_CHANNELS             4U
 
-#define ADC_BUF_LEN              512U
-#define ADC_CH_BUF_LEN    (ADC_BUF_LEN / 2U)
+#define ADC_BURST_SAMPLES        256U
+#define ADC_BUF_LEN              (ADC_BURST_SAMPLES * 2U)
 
 static volatile uint16_t adc1_buf[ADC_BUF_LEN];
 static volatile uint16_t adc2_buf[ADC_BUF_LEN];
@@ -64,6 +64,7 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim4;
 TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim15;
 
 UART_HandleTypeDef huart2;
 
@@ -101,30 +102,14 @@ typedef struct
 
 static Channel_t ch[NUM_CHANNELS];
 
-static volatile uint8_t adc1_half_ready = 0U;
-static volatile uint8_t adc1_full_ready = 0U;
-static volatile uint8_t adc2_half_ready = 0U;
-static volatile uint8_t adc2_full_ready = 0U;
+static volatile uint8_t adc_burst_running = 0U;
+static volatile uint8_t adc1_burst_done   = 0U;
+static volatile uint8_t adc2_burst_done   = 0U;
+static volatile uint8_t adc_active_mask   = 0U;
+static volatile uint16_t adc_valid_samples = 0U;
 
-static volatile uint16_t adc_buffer[ADC_BUF_LEN];
-
-// Глобальные — позиция DMA в момент rising
-static volatile uint16_t adc1_start_pos = 0U;
-static volatile uint16_t adc2_start_pos = 0U;
-
-static volatile uint32_t dbg_stop2_calls = 0U;
-static volatile uint32_t dbg_stop3_calls = 0U;
-static volatile uint32_t dbg_start2_calls = 0U;
-
-// Добавь глобально:
-static volatile uint16_t dbg_ch2_start   = 0U;
-static volatile uint16_t dbg_ch2_end     = 0U;
-static volatile uint16_t dbg_ch2_captured = 0U;
-static volatile uint16_t dbg_ch2_half    = 0U;
-
-static volatile uint16_t dbg_ch2_first_val = 0U;
-static volatile uint16_t dbg_ch3_first_val = 0U;
-static volatile uint16_t dbg_ch2_readstart = 0U;
+static volatile uint16_t dbg_adc1_done_words = 0U;
+static volatile uint16_t dbg_adc2_done_words = 0U;
 
 /* Modbus */
 static volatile uint32_t modbus_last_byte_tick = 0U;
@@ -148,6 +133,7 @@ static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_TIM1_Init(void);
+static void MX_TIM15_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_COMP1_Init(void);
 static void MX_COMP2_Init(void);
@@ -165,12 +151,9 @@ static void     Modbus_ResetRxState(void);
 
 static void 	StartAdcCapture(uint8_t idx);
 static void 	StopAdcCapture(uint8_t idx);
-static void ProcessAdcWindow(
-    const volatile uint16_t *buf,
-    uint16_t                 start,
-    uint16_t                 end,
-    uint8_t                  slot,
-    uint8_t                  idx);
+static void 	StartBurstSampling(void);
+static void 	StopBurstSampling(void);
+static void 	ProcessBurstResults(void);
 static void     UpdateMeasuredValues(uint8_t idx);
 static void     UpdateModbusRegisters(void);
 static void     UpdateAlarmOutput(void);
@@ -179,104 +162,103 @@ static void     UpdateAlarmOutput(void);
 /* USER CODE BEGIN 0 */
 
 // В StartAdcCapture передаём конкретный idx, запускаем только его
+static void StartBurstSampling(void)
+{
+    if (adc_burst_running) return;
+
+    adc1_burst_done = 0U;
+    adc2_burst_done = 0U;
+
+    HAL_ADC_Stop_DMA(&hadc1);
+    HAL_ADC_Stop_DMA(&hadc2);
+
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc1_buf, ADC_BUF_LEN);
+    HAL_ADC_Start_DMA(&hadc2, (uint32_t *)adc2_buf, ADC_BUF_LEN);
+
+    __HAL_TIM_SET_COUNTER(&htim15, 0U);
+    HAL_TIM_Base_Start(&htim15);
+
+    adc_burst_running = 1U;
+}
+
 static void StartAdcCapture(uint8_t idx)
 {
-    DMA_HandleTypeDef *hdma = (idx < 2U) ? hadc1.DMA_Handle : hadc2.DMA_Handle;
+    ch[idx].capture_active = 1U;
+    ch[idx].capture_done   = 0U;
+    adc_active_mask |= (uint8_t)(1U << idx);
 
-    if (!ch[idx].capture_active) {
-        ch[idx].capture_sum       = 0U;
-        ch[idx].capture_peak      = 0U;
-        ch[idx].capture_count     = 0U;
-        ch[idx].capture_done      = 0U;
-
-        // Читаем сырое значение счетчика (остаток пересылок)
-        uint16_t dma_cnt = (uint16_t)__HAL_DMA_GET_COUNTER(hdma);
-
-        // Выравниваем (счетчик DMA убывает, если он нечетный, значит мы находимся внутри пары)
-        // Для ADC_BUF_LEN кратного 2, четные dma_cnt всегда указывают на Rank 1 (канал 0 или 2)
-        // Сделаем так, чтобы dma_cnt всегда был четным
-        if ((dma_cnt % 2U) != 0U) {
-            dma_cnt++; // Сдвигаем на 1 назад, чтобы захватить пару целиком
-        }
-
-        ch[idx].capture_start_pos = dma_cnt;
-        ch[idx].capture_active    = 1U;
+    if (!adc_burst_running) {
+        StartBurstSampling();
     }
+}
+
+static void StopBurstSampling(void)
+{
+    if (!adc_burst_running) return;
+
+    HAL_TIM_Base_Stop(&htim15);
+
+    uint16_t adc1_remaining = (uint16_t)__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle);
+    uint16_t adc2_remaining = (uint16_t)__HAL_DMA_GET_COUNTER(hadc2.DMA_Handle);
+
+    HAL_ADC_Stop_DMA(&hadc1);
+    HAL_ADC_Stop_DMA(&hadc2);
+
+    uint16_t adc1_done_words = (uint16_t)(ADC_BUF_LEN - adc1_remaining);
+    uint16_t adc2_done_words = (uint16_t)(ADC_BUF_LEN - adc2_remaining);
+    uint16_t min_done_words  = (adc1_done_words < adc2_done_words) ? adc1_done_words : adc2_done_words;
+
+    adc_valid_samples = (uint16_t)(min_done_words / 2U);
+
+    adc_burst_running = 0U;
+
+    dbg_adc1_done_words = adc1_done_words;
+    dbg_adc2_done_words = adc2_done_words;
 }
 
 static void StopAdcCapture(uint8_t idx)
 {
     if (!ch[idx].capture_active) return;
+
     ch[idx].capture_active = 0U;
+    adc_active_mask &= (uint8_t)~(1U << idx);
 
-    const volatile uint16_t *buf  = (idx < 2U) ? adc1_buf : adc2_buf;
-    DMA_HandleTypeDef        *hdma = (idx < 2U) ? hadc1.DMA_Handle : hadc2.DMA_Handle;
-    static const uint8_t adc_slot_map[NUM_CHANNELS] = {
-        0U, // ch[0] -> ADC1 rank1
-        1U, // ch[1] -> ADC1 rank2
-        1U, // ch[2] -> ADC2 rank2   <-- поменяли
-        0U  // ch[3] -> ADC2 rank1   <-- поменяли
-    };
-    uint8_t slot = adc_slot_map[idx];
-    uint16_t end = (uint16_t)__HAL_DMA_GET_COUNTER(hdma);
-
-    dbg_ch2_start    = ch[idx].capture_start_pos;
-    dbg_ch2_end      = end;
-    dbg_ch2_captured = (ch[idx].capture_start_pos >= end)
-                       ? (ch[idx].capture_start_pos - end)
-                       : (ADC_BUF_LEN - end + ch[idx].capture_start_pos);
-
-    ProcessAdcWindow(buf, ch[idx].capture_start_pos, end, slot, idx);
+    if (adc_active_mask == 0U) {
+        StopBurstSampling();
+        ProcessBurstResults();
+    }
 }
 
-// ProcessAdcWindow — без изменений, уже правильная
-static void ProcessAdcWindow(
-    const volatile uint16_t *buf,
-    uint16_t                 start,
-    uint16_t                 end,
-    uint8_t                  slot,
-    uint8_t                  idx)
+static void ProcessBurstResults(void)
 {
-    uint16_t captured = (start >= end)
-                        ? (start - end)
-                        : (ADC_BUF_LEN - end + start);
+    static const uint8_t adc_slot_map[NUM_CHANNELS] = {
+        0U, /* ch0 -> ADC1 rank1 */
+        1U, /* ch1 -> ADC1 rank2 */
+        0U, /* ch2 -> ADC2 rank1 */
+        1U  /* ch3 -> ADC2 rank2 */
+    };
 
-    captured &= ~1U;                 // только полные пары ADC1/ADC2 scan
-    if (captured < 2U) return;
+    uint16_t samples = adc_valid_samples;
+    if (samples == 0U) return;
 
-    uint16_t read_start = ADC_BUF_LEN - start;
-    if (read_start >= ADC_BUF_LEN) read_start = 0U;
+    for (uint8_t idx = 0U; idx < NUM_CHANNELS; idx++) {
+        const volatile uint16_t *buf = (idx < 2U) ? adc1_buf : adc2_buf;
+        uint8_t slot = adc_slot_map[idx];
 
-    if (read_start & 1U) {           // выравнивание на начало пары
-        read_start = (read_start + 1U) % ADC_BUF_LEN;
-        if (captured >= 2U) captured -= 2U;
+        uint32_t sum = 0U;
+        uint16_t peak = 0U;
+
+        for (uint16_t j = 0U; j < samples; j++) {
+            uint16_t val = buf[j * 2U + slot];
+            sum += val;
+            if (val > peak) peak = val;
+        }
+
+        ch[idx].capture_sum   = sum;
+        ch[idx].capture_peak  = peak;
+        ch[idx].capture_count = samples;
+        ch[idx].capture_done  = 1U;
     }
-
-    if (captured < 2U) return;
-
-    uint16_t half = captured / 2U;
-
-    if (idx == 2U) {
-        dbg_ch2_readstart = read_start;
-        dbg_ch2_half      = half;
-        dbg_ch2_first_val = adc2_buf[(read_start + 0U) % ADC_BUF_LEN];
-        dbg_ch3_first_val = adc2_buf[(read_start + 1U) % ADC_BUF_LEN];
-    }
-
-    uint32_t sum  = 0U;
-    uint16_t peak = 0U;
-
-    for (uint16_t j = 1U; j < half; j++) {   // пропускаем первый сэмпл
-        uint16_t base = (read_start + j * 2U) % ADC_BUF_LEN;
-        uint16_t val  = buf[(base + slot) % ADC_BUF_LEN];
-        sum += val;
-        if (val > peak) peak = val;
-    }
-
-    ch[idx].capture_sum   = sum;
-    ch[idx].capture_peak  = peak;
-    ch[idx].capture_count = (half > 1U) ? (half - 1U) : 0U;
-    ch[idx].capture_done  = 1U;
 }
 
 
@@ -420,6 +402,7 @@ int main(void)
     __HAL_RCC_TIM3_CLK_ENABLE();
     __HAL_RCC_TIM4_CLK_ENABLE();
     __HAL_RCC_TIM1_CLK_ENABLE();
+    __HAL_RCC_TIM15_CLK_ENABLE();
 
     MX_GPIO_Init();
     MX_DMA_Init();
@@ -432,6 +415,7 @@ int main(void)
     MX_TIM3_Init();
     MX_TIM4_Init();
     MX_TIM1_Init();
+    MX_TIM15_Init();
 
     MX_USART2_UART_Init();
     MX_COMP1_Init();
@@ -442,9 +426,6 @@ int main(void)
     /* USER CODE BEGIN 2 */
     HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
     HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
-
-    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc1_buf, ADC_BUF_LEN);
-    HAL_ADC_Start_DMA(&hadc2, (uint32_t*)adc2_buf, ADC_BUF_LEN);
 
     /* DAC1: CH1 в†’ COMP1, CH2 в†’ COMP2 */
     HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
@@ -617,19 +598,30 @@ void SystemClock_Config(void)
 
     HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-    RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
-    RCC_OscInitStruct.HSIState            = RCC_HSI_ON;
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
     RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-    RCC_OscInitStruct.PLL.PLLState        = RCC_PLL_NONE;
+
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV4;
+    RCC_OscInitStruct.PLL.PLLN = 40;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+    RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+    RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
+
     if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) Error_Handler();
 
-    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
-                                     | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
-    RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_HSI;
-    RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK
+                                | RCC_CLOCKTYPE_SYSCLK
+                                | RCC_CLOCKTYPE_PCLK1
+                                | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
     RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
     RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
-    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK) Error_Handler();
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK) Error_Handler();
 }
 
 static void MX_ADC1_Init(void)
@@ -645,12 +637,12 @@ static void MX_ADC1_Init(void)
     hadc1.Init.ScanConvMode          = ADC_SCAN_ENABLE;
     hadc1.Init.EOCSelection          = ADC_EOC_SEQ_CONV;
     hadc1.Init.LowPowerAutoWait      = DISABLE;
-    hadc1.Init.ContinuousConvMode    = ENABLE;
+    hadc1.Init.ContinuousConvMode    = DISABLE;
     hadc1.Init.NbrOfConversion       = 2;
     hadc1.Init.DiscontinuousConvMode = DISABLE;
-    hadc1.Init.ExternalTrigConv      = ADC_SOFTWARE_START;
-    hadc1.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    hadc1.Init.DMAContinuousRequests = ENABLE;
+    hadc1.Init.ExternalTrigConv      = ADC_EXTERNALTRIG_T15_TRGO;
+    hadc1.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_RISING;
+    hadc1.Init.DMAContinuousRequests = DISABLE;
     hadc1.Init.Overrun               = ADC_OVR_DATA_PRESERVED;
     hadc1.Init.OversamplingMode      = DISABLE;
     if (HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
@@ -661,7 +653,7 @@ static void MX_ADC1_Init(void)
     /* Rank 1  */
     sConfig.Channel      = ADC_CHANNEL_3;
     sConfig.Rank         = ADC_REGULAR_RANK_1;
-    sConfig.SamplingTime = ADC_SAMPLETIME_247CYCLES_5;
+    sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
     sConfig.SingleDiff   = ADC_SINGLE_ENDED;
     sConfig.OffsetNumber = ADC_OFFSET_NONE;
     sConfig.Offset       = 0;
@@ -680,7 +672,7 @@ static void MX_ADC1_Init(void)
     hdma_adc1.Init.MemInc              = DMA_MINC_ENABLE;
     hdma_adc1.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
     hdma_adc1.Init.MemDataAlignment    = DMA_MDATAALIGN_HALFWORD;
-    hdma_adc1.Init.Mode                = DMA_CIRCULAR;
+    hdma_adc1.Init.Mode                = DMA_NORMAL;
     hdma_adc1.Init.Priority            = DMA_PRIORITY_HIGH;
     if (HAL_DMA_Init(&hdma_adc1) != HAL_OK) Error_Handler();
 
@@ -699,19 +691,19 @@ static void MX_ADC2_Init(void)
     hadc2.Init.ScanConvMode          = ADC_SCAN_ENABLE;
     hadc2.Init.EOCSelection          = ADC_EOC_SEQ_CONV;
     hadc2.Init.LowPowerAutoWait      = DISABLE;
-    hadc2.Init.ContinuousConvMode    = ENABLE;
+    hadc2.Init.ContinuousConvMode    = DISABLE;
     hadc2.Init.NbrOfConversion       = 2;
     hadc2.Init.DiscontinuousConvMode = DISABLE;
-    hadc2.Init.ExternalTrigConv      = ADC_SOFTWARE_START;
-    hadc2.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    hadc2.Init.DMAContinuousRequests = ENABLE;
+    hadc2.Init.ExternalTrigConv      = ADC_EXTERNALTRIG_T15_TRGO;
+    hadc2.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_RISING;
+    hadc2.Init.DMAContinuousRequests = DISABLE;
     hadc2.Init.Overrun               = ADC_OVR_DATA_PRESERVED;
     hadc2.Init.OversamplingMode      = DISABLE;
     if (HAL_ADC_Init(&hadc2) != HAL_OK) Error_Handler();
 
     sConfig.Channel      = ADC_CHANNEL_3;
     sConfig.Rank         = ADC_REGULAR_RANK_1;
-    sConfig.SamplingTime = ADC_SAMPLETIME_247CYCLES_5;
+    sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
     sConfig.SingleDiff   = ADC_SINGLE_ENDED;
     sConfig.OffsetNumber = ADC_OFFSET_NONE;
     sConfig.Offset       = 0;
@@ -719,7 +711,7 @@ static void MX_ADC2_Init(void)
 
     sConfig.Channel      = ADC_CHANNEL_4;
     sConfig.Rank         = ADC_REGULAR_RANK_2;
-    sConfig.SamplingTime = ADC_SAMPLETIME_247CYCLES_5;
+    sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
     sConfig.SingleDiff   = ADC_SINGLE_ENDED;
     sConfig.OffsetNumber = ADC_OFFSET_NONE;
     sConfig.Offset       = 0;
@@ -732,7 +724,7 @@ static void MX_ADC2_Init(void)
     hdma_adc2.Init.MemInc              = DMA_MINC_ENABLE;
     hdma_adc2.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
     hdma_adc2.Init.MemDataAlignment    = DMA_MDATAALIGN_HALFWORD;
-    hdma_adc2.Init.Mode                = DMA_CIRCULAR;
+    hdma_adc2.Init.Mode                = DMA_NORMAL;
     hdma_adc2.Init.Priority            = DMA_PRIORITY_HIGH;
     if (HAL_DMA_Init(&hdma_adc2) != HAL_OK) Error_Handler();
 
@@ -835,7 +827,7 @@ static void MX_TIM2_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim2.Instance               = TIM2;
-    htim2.Init.Prescaler         = 15;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
+    htim2.Init.Prescaler         = 79;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
     htim2.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim2.Init.Period            = 0xFFFFFFFFU;
     htim2.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -884,7 +876,7 @@ static void MX_TIM3_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim3.Instance               = TIM3;
-    htim3.Init.Prescaler         = 15;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
+    htim3.Init.Prescaler         = 79;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
     htim3.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim3.Init.Period            = 0xFFFFU;
     htim3.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -933,7 +925,7 @@ static void MX_TIM4_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim4.Instance               = TIM4;
-    htim4.Init.Prescaler         = 15;
+    htim4.Init.Prescaler         = 79;
     htim4.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim4.Init.Period            = 0xFFFFU;
     htim4.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -982,7 +974,7 @@ static void MX_TIM1_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim1.Instance               = TIM1;
-    htim1.Init.Prescaler         = 15;
+    htim1.Init.Prescaler         = 79;
     htim1.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim1.Init.Period            = 0xFFFFU;
     htim1.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -1022,6 +1014,25 @@ static void MX_TIM1_Init(void)
 
     HAL_NVIC_SetPriority(TIM1_CC_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(TIM1_CC_IRQn);
+}
+
+static void MX_TIM15_Init(void)
+{
+    TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+    htim15.Instance = TIM15;
+    htim15.Init.Prescaler = 0;
+    htim15.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim15.Init.Period = 17;
+    htim15.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim15.Init.RepetitionCounter = 0;
+    htim15.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim15) != HAL_OK) Error_Handler();
+
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
+    sMasterConfig.MasterOutputTrigger2 = TIM_TRGO2_RESET;
+    sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim15, &sMasterConfig) != HAL_OK) Error_Handler();
 }
 
 static void MX_USART2_UART_Init(void)
