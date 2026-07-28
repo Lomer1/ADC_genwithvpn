@@ -12,20 +12,33 @@
 #define NUM_CHANNELS             4U
 
 #define ADC_BURST_SAMPLES        256U
-#define ADC_BUF_LEN              (ADC_BURST_SAMPLES * 2U)
+#define ADC_BUF_LEN              (ADC_BURST_SAMPLES * 2U)  /* 2 ranks per ADC sample */
 
 static volatile uint16_t adc1_buf[ADC_BUF_LEN];
 static volatile uint16_t adc2_buf[ADC_BUF_LEN];
 
 #define VREF                     3.3f
-#define R_SHUNT                  0.95f
+#define R_SHUNT                  0.95f   /* Ohm */
 #define ADC_MAX                  4095.0f
-#define SIGNAL_TIMEOUT_MS        1000U
+#define SIGNAL_TIMEOUT_MS        1000U   /* no pulse → clear measured values */
 
 #define MODBUS_SLAVE_ADDR        0x01U
 #define MODBUS_FUNC_READ_HOLDING 0x03U
-#define MODBUS_REGS_PER_CH       5U
-#define MODBUS_MAX_REGS          (NUM_CHANNELS * MODBUS_REGS_PER_CH)   /* 20 */
+
+/*
+ * Holding map: 16 registers (4 per channel).
+ *   base = channel_index * MODBUS_REGS_PER_CH
+ *   +0 signal_valid (0/1)
+ *   +1 I_avg ×100 (mA)
+ *   +2 pulse_width_us
+ *   +3 alarm (1 = COMP latched overcurrent, ADC peak >2.5 mA, or pulse >300 µs)
+ */
+#define MODBUS_REG_SIGNAL_VALID    0U
+#define MODBUS_REG_CURRENT_AVG     1U
+#define MODBUS_REG_PULSE_WIDTH_US  2U
+#define MODBUS_REG_ALARM           3U
+#define MODBUS_REGS_PER_CH         4U
+#define MODBUS_MAX_REGS            (NUM_CHANNELS * MODBUS_REGS_PER_CH)
 #define MODBUS_RX_BUF_LEN        64U
 #define MODBUS_TX_BUF_LEN        128U
 #define MODBUS_FRAME_GAP_MS      4U
@@ -34,15 +47,12 @@ static volatile uint16_t adc2_buf[ADC_BUF_LEN];
 #define MODBUS_EX_ILLEGAL_ADDR   0x02U
 #define MODBUS_EX_ILLEGAL_VALUE  0x03U
 
-#define PULSE_MIN_US             10U
-#define PULSE_JUMP_FACTOR        10U
-#define PERIOD_JUMP_FACTOR       2U
-
 #define ALARM_GPIO_PORT          ALARM_GPIO_Port
 #define ALARM_GPIO_PIN           ALARM_Pin
 
-#define DAC_OVERCURRENT_CODE     3100U
+/* Overcurrent: 2.5 mA on shunt → V_th = OVERCURRENT_LIMIT_MA * R_SHUNT = 2.375 V */
 #define OVERCURRENT_LIMIT_MA     2.5f
+#define DAC_OVERCURRENT_CODE     3150U   /* round(2.375 / 3.3 * 4095) */
 #define ALARM_PULSE_WIDTH_US     300U
 /* USER CODE END PD */
 
@@ -70,48 +80,39 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
-
 typedef struct
 {
-
+    /* ADC capture window (rising → falling) */
     volatile uint8_t  capture_active;
     volatile uint8_t  capture_done;
     volatile uint32_t capture_sum;
     volatile uint16_t capture_peak;
     volatile uint32_t capture_count;
 
-
+    /* Last computed amplitude */
     volatile uint16_t adc_result;
     volatile float    voltage;
     volatile float    current_mA;
     volatile float    current_peak_mA;
-    volatile uint32_t adc_last_tick;
+    volatile uint32_t adc_last_tick;   /* last rising edge / measurement update */
 
-
-    volatile uint32_t pulse_width_ticks;
+    /* Pulse timing from input-capture (1 tick = 1 µs) */
     volatile uint32_t pulse_period_ticks;
     volatile uint16_t pulse_width_us;
-    volatile uint16_t pulse_width_us_raw;
-    volatile uint32_t pulse_period_prev;
-    volatile uint16_t pulse_width_prev;
-    volatile uint16_t capture_start_pos;
 
-
+    /* Hardware comparator: live level + sticky latch for Modbus */
     volatile uint8_t  comp_overcurrent;
+    volatile uint8_t  comp_overcurrent_latched;
 } Channel_t;
 
 static Channel_t ch[NUM_CHANNELS];
 
-static volatile uint8_t adc_burst_running = 0U;
-static volatile uint8_t adc1_burst_done   = 0U;
-static volatile uint8_t adc2_burst_done   = 0U;
-static volatile uint8_t adc_active_mask   = 0U;
-static volatile uint16_t adc_valid_samples = 0U;
+static volatile uint8_t  adc_burst_running       = 0U;
+static volatile uint8_t  adc_active_mask         = 0U;
+static volatile uint8_t  burst_participants_mask = 0U;
+static volatile uint16_t adc_valid_samples       = 0U;
 
-static volatile uint16_t dbg_adc1_done_words = 0U;
-static volatile uint16_t dbg_adc2_done_words = 0U;
-
-/* Modbus */
+/* Modbus RTU (USART2) */
 static volatile uint32_t modbus_last_byte_tick = 0U;
 static volatile uint8_t  modbus_rx_len         = 0U;
 static volatile uint8_t  modbus_rx_ready       = 0U;
@@ -120,7 +121,7 @@ static volatile uint8_t  modbus_tx_busy        = 0U;
 static uint16_t modbus_regs[MODBUS_MAX_REGS];
 static uint8_t  modbus_rx_buf[MODBUS_RX_BUF_LEN];
 static uint8_t  modbus_tx_buf[MODBUS_TX_BUF_LEN];
-static uint8_t  uart_rx_byte                   = 0U;
+static uint8_t  uart_rx_byte = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -153,21 +154,19 @@ static void 	StartAdcCapture(uint8_t idx);
 static void 	StopAdcCapture(uint8_t idx);
 static void 	StartBurstSampling(void);
 static void 	StopBurstSampling(void);
-static void 	ProcessBurstResults(void);
+static void 	ProcessBurstResults(uint8_t participants_mask);
 static void     UpdateMeasuredValues(uint8_t idx);
+static uint8_t  ChannelAlarmActive(uint8_t i);
 static void     UpdateModbusRegisters(void);
 static void     UpdateAlarmOutput(void);
 /* USER CODE END PFP */
 
 /* USER CODE BEGIN 0 */
 
-// В StartAdcCapture передаём конкретный idx, запускаем только его
+/* Start shared ADC1+ADC2 burst triggered by TIM15 TRGO. */
 static void StartBurstSampling(void)
 {
     if (adc_burst_running) return;
-
-    adc1_burst_done = 0U;
-    adc2_burst_done = 0U;
 
     HAL_ADC_Stop_DMA(&hadc1);
     HAL_ADC_Stop_DMA(&hadc2);
@@ -181,17 +180,20 @@ static void StartBurstSampling(void)
     adc_burst_running = 1U;
 }
 
+/* Mark channel as active; start burst if none is running. */
 static void StartAdcCapture(uint8_t idx)
 {
     ch[idx].capture_active = 1U;
     ch[idx].capture_done   = 0U;
-    adc_active_mask |= (uint8_t)(1U << idx);
+    adc_active_mask         |= (uint8_t)(1U << idx);
+    burst_participants_mask |= (uint8_t)(1U << idx);
 
     if (!adc_burst_running) {
         StartBurstSampling();
     }
 }
 
+/* Stop TIM15 trigger and freeze DMA progress into adc_valid_samples. */
 static void StopBurstSampling(void)
 {
     if (!adc_burst_running) return;
@@ -208,14 +210,13 @@ static void StopBurstSampling(void)
     uint16_t adc2_done_words = (uint16_t)(ADC_BUF_LEN - adc2_remaining);
     uint16_t min_done_words  = (adc1_done_words < adc2_done_words) ? adc1_done_words : adc2_done_words;
 
+    /* interleaved [rank1, rank2, ...] → number of complete sample pairs */
     adc_valid_samples = (uint16_t)(min_done_words / 2U);
 
     adc_burst_running = 0U;
-
-    dbg_adc1_done_words = adc1_done_words;
-    dbg_adc2_done_words = adc2_done_words;
 }
 
+/* Clear channel active bit; when last channel ends — stop burst and process. */
 static void StopAdcCapture(uint8_t idx)
 {
     if (!ch[idx].capture_active) return;
@@ -224,24 +225,29 @@ static void StopAdcCapture(uint8_t idx)
     adc_active_mask &= (uint8_t)~(1U << idx);
 
     if (adc_active_mask == 0U) {
+        uint8_t participants = burst_participants_mask;
+        burst_participants_mask = 0U;
         StopBurstSampling();
-        ProcessBurstResults();
+        ProcessBurstResults(participants);
     }
 }
 
-static void ProcessBurstResults(void)
+/* Average + peak only for channels that opened an ADC window this burst. */
+static void ProcessBurstResults(uint8_t participants_mask)
 {
     static const uint8_t adc_slot_map[NUM_CHANNELS] = {
-        0U, /* ch0 -> ADC1 rank1 */
-        1U, /* ch1 -> ADC1 rank2 */
-        0U, /* ch2 -> ADC2 rank1 */
-        1U  /* ch3 -> ADC2 rank2 */
+        0U, /* ch0 → ADC1 rank1 */
+        1U, /* ch1 → ADC1 rank2 */
+        0U, /* ch2 → ADC2 rank1 */
+        1U  /* ch3 → ADC2 rank2 */
     };
 
     uint16_t samples = adc_valid_samples;
-    if (samples == 0U) return;
+    if ((samples == 0U) || (participants_mask == 0U)) return;
 
     for (uint8_t idx = 0U; idx < NUM_CHANNELS; idx++) {
+        if ((participants_mask & (uint8_t)(1U << idx)) == 0U) continue;
+
         const volatile uint16_t *buf = (idx < 2U) ? adc1_buf : adc2_buf;
         uint8_t slot = adc_slot_map[idx];
 
@@ -261,7 +267,7 @@ static void ProcessBurstResults(void)
     }
 }
 
-
+/* Publish capture_sum/peak into voltage / current fields. */
 static void UpdateMeasuredValues(uint8_t idx)
 {
     if (!(ch[idx].capture_done && (ch[idx].capture_count > 0U))) return;
@@ -282,8 +288,21 @@ static void UpdateMeasuredValues(uint8_t idx)
     float peak_v            = ((float)peak / ADC_MAX) * VREF;
     ch[idx].current_peak_mA = peak_v / R_SHUNT;
     ch[idx].adc_last_tick   = HAL_GetTick();
+
+    /* Peak above limit keeps amplitude alarm; a good pulse clears COMP latch */
+    if (ch[idx].current_peak_mA > OVERCURRENT_LIMIT_MA)
+        ch[idx].comp_overcurrent_latched = 1U;
+    else if (!ch[idx].comp_overcurrent)
+        ch[idx].comp_overcurrent_latched = 0U;
 }
 
+/* Alarm: latched COMP / ADC peak overcurrent, or pulse too wide. */
+static uint8_t ChannelAlarmActive(uint8_t i)
+{
+    return (ch[i].comp_overcurrent_latched ||
+            (ch[i].current_peak_mA > OVERCURRENT_LIMIT_MA) ||
+            (ch[i].pulse_width_us > ALARM_PULSE_WIDTH_US)) ? 1U : 0U;
+}
 
 static void UpdateModbusRegisters(void)
 {
@@ -294,27 +313,30 @@ static void UpdateModbusRegisters(void)
 
         if (!signal_valid)
         {
-            ch[i].adc_result  = 0U;
-            ch[i].current_mA  = 0.0f;
+            ch[i].adc_result      = 0U;
+            ch[i].voltage         = 0.0f;
+            ch[i].current_mA      = 0.0f;
+            ch[i].current_peak_mA = 0.0f;
+            ch[i].pulse_width_us  = 0U;
+            ch[i].pulse_period_ticks = 0U;
+            ch[i].comp_overcurrent_latched = 0U;
         }
 
         uint16_t base = (uint16_t)(i * MODBUS_REGS_PER_CH);
-        modbus_regs[base + 0U] = (uint16_t)(ch[i].voltage         * 100.0f);
-        modbus_regs[base + 1U] = (uint16_t)(ch[i].current_mA      * 100.0f);
-        modbus_regs[base + 2U] = (uint16_t)(ch[i].current_peak_mA * 100.0f);
-        modbus_regs[base + 3U] = signal_valid;
-        modbus_regs[base + 4U] = ((ch[i].current_mA > OVERCURRENT_LIMIT_MA) ||
-                                   (ch[i].pulse_width_us > ALARM_PULSE_WIDTH_US)) ? 1U : 0U;
+        modbus_regs[base + MODBUS_REG_SIGNAL_VALID]   = signal_valid;
+        modbus_regs[base + MODBUS_REG_CURRENT_AVG]    = (uint16_t)(ch[i].current_mA * 100.0f);
+        modbus_regs[base + MODBUS_REG_PULSE_WIDTH_US] = ch[i].pulse_width_us;
+        modbus_regs[base + MODBUS_REG_ALARM]          = ChannelAlarmActive(i);
     }
 }
 
-
+/* Drive ALARM pin from the same criteria as Modbus alarm register. */
 static void UpdateAlarmOutput(void)
 {
     uint8_t alarm = 0U;
     for (uint8_t i = 0U; i < NUM_CHANNELS; i++)
     {
-        if (ch[i].comp_overcurrent || (ch[i].pulse_width_us > ALARM_PULSE_WIDTH_US))
+        if (ChannelAlarmActive(i))
         {
             alarm = 1U;
             break;
@@ -324,18 +346,12 @@ static void UpdateAlarmOutput(void)
                       alarm ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-/* ---------- Callbacks ---------- */
-
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance != USART2) return;
     modbus_tx_busy = 0U;
     HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
 }
-
-
-
-
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
@@ -349,7 +365,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
 }
 
-
+/*
+ * PWM input capture:
+ *   ch0 TIM2 / ch1 TIM3 — CH2 rising (period), CH1 falling (width)
+ *   ch2 TIM4 / ch3 TIM1 — CH1 rising (period), CH2 falling (width)
+ * Rising starts ADC window; falling stops it.
+ */
 void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
 {
     uint8_t idx        = 0xFFU;
@@ -360,32 +381,29 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
     else if (htim->Instance == TIM3) { idx = 1U; rising_ch = HAL_TIM_ACTIVE_CHANNEL_2; falling_ch = HAL_TIM_ACTIVE_CHANNEL_1; }
     else if (htim->Instance == TIM4) { idx = 2U; rising_ch = HAL_TIM_ACTIVE_CHANNEL_1; falling_ch = HAL_TIM_ACTIVE_CHANNEL_2; }
     else if (htim->Instance == TIM1) { idx = 3U; rising_ch = HAL_TIM_ACTIVE_CHANNEL_1; falling_ch = HAL_TIM_ACTIVE_CHANNEL_2; }
+    else return;
 
     if (htim->Channel == (HAL_TIM_ActiveChannel)rising_ch)
     {
-        uint32_t period, width;
+        uint32_t period;
+        uint32_t width;
         if (idx == 0U || idx == 1U) {
-            period = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2); // CH2 = DIRECTTI, защёлкивает период
-            width  = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1); // CH1 = INDIRECTTI, защёлкивает ширину
+            period = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2);
+            width  = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
         } else {
-            period = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1); // CH1 = DIRECTTI
-            width  = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2); // CH2 = INDIRECTTI
+            period = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+            width  = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2);
         }
-        ch[idx].pulse_width_us_raw = (uint16_t)width;
         ch[idx].pulse_period_ticks = period;
-        ch[idx].pulse_width_ticks  = width;
         ch[idx].pulse_width_us     = (uint16_t)width;
-        ch[idx].pulse_width_prev   = (uint16_t)width;
-        ch[idx].pulse_period_prev  = period;
         ch[idx].adc_last_tick      = HAL_GetTick();
 
-        StartAdcCapture(idx);  // просто, без условий
+        StartAdcCapture(idx);
     }
 
     if (htim->Channel == (HAL_TIM_ActiveChannel)falling_ch)
     {
         StopAdcCapture(idx);
-        return;
     }
 }
 /* USER CODE END 0 */
@@ -427,13 +445,12 @@ int main(void)
     HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
     HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
 
-    /* DAC1: CH1 в†’ COMP1, CH2 в†’ COMP2 */
+    /* Internal DAC thresholds for COMP1..4 (2.5 mA) */
     HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, DAC_OVERCURRENT_CODE);
     HAL_DAC_Start(&hdac1, DAC_CHANNEL_2);
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_2, DAC_ALIGN_12B_R, DAC_OVERCURRENT_CODE);
 
-    /* DAC3: CH1 в†’ COMP3, CH2 в†’ COMP4 */
     HAL_DAC_Start(&hdac3, DAC_CHANNEL_1);
     HAL_DAC_SetValue(&hdac3, DAC_CHANNEL_1, DAC_ALIGN_12B_R, DAC_OVERCURRENT_CODE);
     HAL_DAC_Start(&hdac3, DAC_CHANNEL_2);
@@ -446,27 +463,29 @@ int main(void)
 
     HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1U);
 
-    /* TIM2: CH2=period(rising), CH1=width(falling) вЂ” РєР°Рє РІ СЂР°Р±РѕС‡РµРј РѕРґРЅРѕРєР°РЅР°Р»СЊРЅРѕРј РєРѕРґРµ */
+    /* Input-capture: start both edges for each channel timer */
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2);
-
-    /* TIM3/4/8: CH1=rising, CH2=falling */
     HAL_TIM_IC_Start_IT(&htim3, TIM_CHANNEL_1);
     HAL_TIM_IC_Start_IT(&htim3, TIM_CHANNEL_2);
-
     HAL_TIM_IC_Start_IT(&htim4, TIM_CHANNEL_1);
     HAL_TIM_IC_Start_IT(&htim4, TIM_CHANNEL_2);
-
     HAL_TIM_IC_Start_IT(&htim1, TIM_CHANNEL_1);
     HAL_TIM_IC_Start_IT(&htim1, TIM_CHANNEL_2);
     /* USER CODE END 2 */
 
     while (1)
     {
+        /* Poll COMP; latch HIGH so Modbus sees amplitude alarm between pulses */
         ch[0].comp_overcurrent = (HAL_COMP_GetOutputLevel(&hcomp1) == COMP_OUTPUT_LEVEL_HIGH) ? 1U : 0U;
         ch[1].comp_overcurrent = (HAL_COMP_GetOutputLevel(&hcomp2) == COMP_OUTPUT_LEVEL_HIGH) ? 1U : 0U;
         ch[2].comp_overcurrent = (HAL_COMP_GetOutputLevel(&hcomp3) == COMP_OUTPUT_LEVEL_HIGH) ? 1U : 0U;
         ch[3].comp_overcurrent = (HAL_COMP_GetOutputLevel(&hcomp4) == COMP_OUTPUT_LEVEL_HIGH) ? 1U : 0U;
+        for (uint8_t i = 0U; i < NUM_CHANNELS; i++)
+        {
+            if (ch[i].comp_overcurrent)
+                ch[i].comp_overcurrent_latched = 1U;
+        }
 
         for (uint8_t i = 0U; i < NUM_CHANNELS; i++)
             UpdateMeasuredValues(i);
@@ -589,7 +608,7 @@ static void Modbus_Process(void)
 }
 /* USER CODE END 4 */
 
-/* ---------- РРЅРёС†РёР°Р»РёР·Р°С†РёРё РїРµСЂРёС„РµСЂРёРё (РёР· CubeMX, РЅРµ С‚СЂРѕРіР°С‚СЊ) ---------- */
+/* ---------- Peripheral init (CubeMX-generated base) ---------- */
 
 void SystemClock_Config(void)
 {
@@ -664,7 +683,7 @@ static void MX_ADC1_Init(void)
     sConfig.Rank         = ADC_REGULAR_RANK_2;
     if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) Error_Handler();
 
-    /* --- DMA для ADC1 --- */
+    /* DMA: ADC1 → DMA1 Channel1 */
     hdma_adc1.Instance                 = DMA1_Channel1;
     hdma_adc1.Init.Request             = DMA_REQUEST_ADC1;
     hdma_adc1.Init.Direction           = DMA_PERIPH_TO_MEMORY;
@@ -717,7 +736,8 @@ static void MX_ADC2_Init(void)
     sConfig.Offset       = 0;
     if (HAL_ADC_ConfigChannel(&hadc2, &sConfig) != HAL_OK) Error_Handler();
 
-    hdma_adc2.Instance                 = DMA1_Channel2;  // ADC2 → DMAMUX → DMA1_Ch2
+    /* DMA: ADC2 → DMA1 Channel2 */
+    hdma_adc2.Instance                 = DMA1_Channel2;
     hdma_adc2.Init.Request             = DMA_REQUEST_ADC2;
     hdma_adc2.Init.Direction           = DMA_PERIPH_TO_MEMORY;
     hdma_adc2.Init.PeriphInc           = DMA_PINC_DISABLE;
@@ -731,13 +751,14 @@ static void MX_ADC2_Init(void)
     __HAL_LINKDMA(&hadc2, DMA_Handle, hdma_adc2);
 }
 
+/* COMP× vs DAC×_CHy: +input = channel signal, −input = 2.5 mA threshold, 40 mV hysteresis */
 static void MX_COMP1_Init(void)
 {
     hcomp1.Instance          = COMP1;
-    hcomp1.Init.InputPlus    = COMP_INPUT_PLUS_IO2;
+    hcomp1.Init.InputPlus    = COMP_INPUT_PLUS_IO2;       /* PB1 */
     hcomp1.Init.InputMinus   = COMP_INPUT_MINUS_DAC1_CH1;
     hcomp1.Init.OutputPol    = COMP_OUTPUTPOL_NONINVERTED;
-    hcomp1.Init.Hysteresis   = COMP_HYSTERESIS_NONE;
+    hcomp1.Init.Hysteresis   = COMP_HYSTERESIS_MEDIUM;
     hcomp1.Init.BlankingSrce = COMP_BLANKINGSRC_NONE;
     hcomp1.Init.TriggerMode  = COMP_TRIGGERMODE_NONE;
     if (HAL_COMP_Init(&hcomp1) != HAL_OK) Error_Handler();
@@ -746,10 +767,10 @@ static void MX_COMP1_Init(void)
 static void MX_COMP2_Init(void)
 {
     hcomp2.Instance          = COMP2;
-    hcomp2.Init.InputPlus    = COMP_INPUT_PLUS_IO2;
+    hcomp2.Init.InputPlus    = COMP_INPUT_PLUS_IO2;       /* PA3 */
     hcomp2.Init.InputMinus   = COMP_INPUT_MINUS_DAC1_CH2;
     hcomp2.Init.OutputPol    = COMP_OUTPUTPOL_NONINVERTED;
-    hcomp2.Init.Hysteresis   = COMP_HYSTERESIS_NONE;
+    hcomp2.Init.Hysteresis   = COMP_HYSTERESIS_MEDIUM;
     hcomp2.Init.BlankingSrce = COMP_BLANKINGSRC_NONE;
     hcomp2.Init.TriggerMode  = COMP_TRIGGERMODE_NONE;
     if (HAL_COMP_Init(&hcomp2) != HAL_OK) Error_Handler();
@@ -758,10 +779,10 @@ static void MX_COMP2_Init(void)
 static void MX_COMP3_Init(void)
 {
     hcomp3.Instance          = COMP3;
-    hcomp3.Init.InputPlus    = COMP_INPUT_PLUS_IO1;
+    hcomp3.Init.InputPlus    = COMP_INPUT_PLUS_IO1;       /* PA0 */
     hcomp3.Init.InputMinus   = COMP_INPUT_MINUS_DAC3_CH1;
     hcomp3.Init.OutputPol    = COMP_OUTPUTPOL_NONINVERTED;
-    hcomp3.Init.Hysteresis   = COMP_HYSTERESIS_NONE;
+    hcomp3.Init.Hysteresis   = COMP_HYSTERESIS_MEDIUM;
     hcomp3.Init.BlankingSrce = COMP_BLANKINGSRC_NONE;
     hcomp3.Init.TriggerMode  = COMP_TRIGGERMODE_NONE;
     if (HAL_COMP_Init(&hcomp3) != HAL_OK) Error_Handler();
@@ -770,10 +791,10 @@ static void MX_COMP3_Init(void)
 static void MX_COMP4_Init(void)
 {
     hcomp4.Instance          = COMP4;
-    hcomp4.Init.InputPlus    = COMP_INPUT_PLUS_IO1;
+    hcomp4.Init.InputPlus    = COMP_INPUT_PLUS_IO1;       /* PB0 */
     hcomp4.Init.InputMinus   = COMP_INPUT_MINUS_DAC3_CH2;
     hcomp4.Init.OutputPol    = COMP_OUTPUTPOL_NONINVERTED;
-    hcomp4.Init.Hysteresis   = COMP_HYSTERESIS_NONE;
+    hcomp4.Init.Hysteresis   = COMP_HYSTERESIS_MEDIUM;
     hcomp4.Init.BlankingSrce = COMP_BLANKINGSRC_NONE;
     hcomp4.Init.TriggerMode  = COMP_TRIGGERMODE_NONE;
     if (HAL_COMP_Init(&hcomp4) != HAL_OK) Error_Handler();
@@ -819,6 +840,7 @@ static void MX_DAC3_Init(void)
     if (HAL_DAC_ConfigChannel(&hdac3, &sConfig, DAC_CHANNEL_2) != HAL_OK) Error_Handler();
 }
 
+/* TIM2 — ch0 PWM input (32-bit). Prescaler 79 @ 80 MHz → 1 tick = 1 µs */
 static void MX_TIM2_Init(void)
 {
     TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
@@ -827,7 +849,7 @@ static void MX_TIM2_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim2.Instance               = TIM2;
-    htim2.Init.Prescaler         = 79;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
+    htim2.Init.Prescaler         = 79;
     htim2.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim2.Init.Period            = 0xFFFFFFFFU;
     htim2.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -837,21 +859,20 @@ static void MX_TIM2_Init(void)
     sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
     if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK) Error_Handler();
 
-    /* CH2: DIRECTTI, RISING вЂ” РїРµСЂРёРѕРґ Рё СЃС‚Р°СЂС‚ РѕРєРЅР° */
+    /* CH2 DIRECTTI rising — period + ADC window start (PA1) */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_RISING;
     sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
 
-    /* CH1: INDIRECTTI, FALLING вЂ” С€РёСЂРёРЅР° Рё СЃС‚РѕРї РѕРєРЅР° */
+    /* CH1 INDIRECTTI falling — pulse width + ADC window stop */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_FALLING;
     sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* Slave reset РїРѕ TI2FP2 rising вЂ” РєР°Рє РІ СЃС‚Р°СЂРѕР№ СЂР°Р±РѕС‡РµР№ РІРµСЂСЃРёРё */
     sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
     sSlaveConfig.InputTrigger     = TIM_TS_TI2FP2;
     sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
@@ -867,7 +888,7 @@ static void MX_TIM2_Init(void)
     HAL_NVIC_EnableIRQ(TIM2_IRQn);
 }
 
-/* TIM3 вЂ” РєР°РЅР°Р» 2 (16-Р±РёС‚, prescaler 0 в†’ 1 С‚РёРє = ~62.5 РЅСЃ РїСЂРё 16 РњР“С†) */
+/* TIM3 — ch1 PWM input (16-bit), same 1 µs tick */
 static void MX_TIM3_Init(void)
 {
     TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
@@ -876,7 +897,7 @@ static void MX_TIM3_Init(void)
     TIM_IC_InitTypeDef      sConfigIC          = {0};
 
     htim3.Instance               = TIM3;
-    htim3.Init.Prescaler         = 79;   /* 1 С‚РёРє = 1 РјРєСЃ РїСЂРё 16 РњР“С† */
+    htim3.Init.Prescaler         = 79;
     htim3.Init.CounterMode       = TIM_COUNTERMODE_UP;
     htim3.Init.Period            = 0xFFFFU;
     htim3.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
@@ -886,21 +907,20 @@ static void MX_TIM3_Init(void)
     sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
     if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK) Error_Handler();
 
-    /* CH2: DIRECTTI, RISING вЂ” РїРµСЂРёРѕРґ Рё СЃС‚Р°СЂС‚ РѕРєРЅР° (РІРЅРµС€РЅРёР№ РІС…РѕРґ РЅР° PA4) */
+    /* CH2 DIRECTTI rising — period (PA4) */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_RISING;
     sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim3, &sConfigIC, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
 
-    /* CH1: INDIRECTTI, FALLING вЂ” С€РёСЂРёРЅР° Рё СЃС‚РѕРї РѕРєРЅР° (РѕС‚ TI2) */
+    /* CH1 INDIRECTTI falling — width */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_FALLING;
     sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim3, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* Slave reset РїРѕ TI2FP2 rising */
     sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
     sSlaveConfig.InputTrigger     = TIM_TS_TI2FP2;
     sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
@@ -916,7 +936,7 @@ static void MX_TIM3_Init(void)
     HAL_NVIC_EnableIRQ(TIM3_IRQn);
 }
 
-/* TIM4 */
+/* TIM4 — ch2 PWM input (16-bit), 1 µs tick */
 static void MX_TIM4_Init(void)
 {
     TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
@@ -935,21 +955,20 @@ static void MX_TIM4_Init(void)
     sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
     if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK) Error_Handler();
 
-    /* CH1: DIRECTTI, RISING */
+    /* CH1 DIRECTTI rising — period (PA11) */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_RISING;
     sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim4, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* CH2: INDIRECTTI, FALLING */
+    /* CH2 INDIRECTTI falling — width */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_FALLING;
     sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim4, &sConfigIC, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
 
-    /* Slave reset TI1FP1 rising */
     sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
     sSlaveConfig.InputTrigger     = TIM_TS_TI1FP1;
     sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
@@ -965,7 +984,7 @@ static void MX_TIM4_Init(void)
     HAL_NVIC_EnableIRQ(TIM4_IRQn);
 }
 
-/* TIM8  */
+/* TIM1 — ch3 PWM input (16-bit), 1 µs tick */
 static void MX_TIM1_Init(void)
 {
     TIM_ClockConfigTypeDef  sClockSourceConfig = {0};
@@ -985,21 +1004,20 @@ static void MX_TIM1_Init(void)
     sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
     if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK) Error_Handler();
 
-    /* CH1: PA8, DIRECTTI, RISING — period */
+    /* CH1 DIRECTTI rising — period (PA8) */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_RISING;
     sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim1, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
 
-    /* CH2: PA9, INDIRECTTI, FALLING — width */
+    /* CH2 INDIRECTTI falling — width */
     sConfigIC.ICPolarity  = TIM_INPUTCHANNELPOLARITY_FALLING;
     sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
     sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
-    sConfigIC.ICFilter    = 8;
+    sConfigIC.ICFilter    = 1;
     if (HAL_TIM_IC_ConfigChannel(&htim1, &sConfigIC, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
 
-    /* Slave reset по TI1FP1 rising */
     sSlaveConfig.SlaveMode        = TIM_SLAVEMODE_RESET;
     sSlaveConfig.InputTrigger     = TIM_TS_TI1FP1;
     sSlaveConfig.TriggerPolarity  = TIM_TRIGGERPOLARITY_RISING;
@@ -1016,6 +1034,7 @@ static void MX_TIM1_Init(void)
     HAL_NVIC_EnableIRQ(TIM1_CC_IRQn);
 }
 
+/* TIM15 — ADC sample-rate trigger (TRGO update) */
 static void MX_TIM15_Init(void)
 {
     TIM_MasterConfigTypeDef sMasterConfig = {0};
@@ -1062,11 +1081,10 @@ static void MX_DMA_Init(void)
     __HAL_RCC_DMAMUX1_CLK_ENABLE();
     __HAL_RCC_DMA1_CLK_ENABLE();
 
-    /* DMA для ADC1 — Channel 1 */
+    /* NVIC for ADC DMA channels */
     HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
 
-    /* DMA для ADC2 — Channel 2 */
     HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(DMA1_Channel2_IRQn);
 }
@@ -1153,7 +1171,7 @@ static void MX_GPIO_Init(void)
     GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull      = GPIO_PULLDOWN;
     GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
-    GPIO_InitStruct.Alternate = GPIO_AF10_TIM4;   // проверь AF номер в ioc!
+    GPIO_InitStruct.Alternate = GPIO_AF10_TIM4;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
     /* PA12 — TIM4_CH2 (INDIRECTTI используется автоматически) */
